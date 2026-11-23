@@ -42,6 +42,7 @@ CONF_OVERCOOLING_SETTING = "overcooling_setting"
 CONF_COOLING_THERMAL_OFF_FAN_SETTING = "cooling_thermal_off_fan_setting"
 CONF_CONTINUOUS_FAN_SETTING = "continuous_fan_setting"
 CONF_REASSERT_AFTER_UNIT_RESET = "reassert_after_unit_reset"
+CONF_COMFORT_RANGE = "comfort_range"
 CONF_UNIT_RESET_REASSERTS = "unit_reset_reasserts"
 CONF_UNIT_RESTARTS = "unit_restarts"
 CONF_REPORTED_FAN_SPEED = "reported_fan_speed"
@@ -114,6 +115,10 @@ CONFIG_SCHEMA = climate.climate_schema(LgController).extend(
         # the startup exchange and resend it again once that completes. Rate limited; see
         # LgController::try_reassert_() and request_reinit_().
         cv.Optional(CONF_REASSERT_AFTER_UNIT_RESET, default=False): cv.boolean,
+        # Comfort-range facade: HA sees one Heat/Cool climate with a heat (low) and a cool
+        # (high) setpoint and On/Off; the board keeps the unit in COOL or HEAT itself, armed
+        # on the side the room is nearer. See LgController "Comfort range".
+        cv.Optional(CONF_COMFORT_RANGE, default=False): cv.boolean,
         # Count of such reasserts since boot (diagnostic). total_increasing: a board reboot
         # restarts the count at 0, which reads as a meter reset.
         cv.Optional(CONF_UNIT_RESET_REASSERTS): sensor.sensor_schema(
@@ -322,6 +327,7 @@ async def to_code(config):
     cg.add(var.set_cooling_thermal_off_fan_target(config[CONF_COOLING_THERMAL_OFF_FAN_SETTING]))
     cg.add(var.set_continuous_fan_target(config[CONF_CONTINUOUS_FAN_SETTING]))
     cg.add(var.set_reassert_after_unit_reset(config[CONF_REASSERT_AFTER_UNIT_RESET]))
+    cg.add(var.set_comfort_range(config[CONF_COMFORT_RANGE]))
     for key in (CONF_TEMPERATURE_CONTROL_STEP, CONF_STATIC_PRESSURE_STEP,
                 CONF_CONTINUOUS_FAN, CONF_TEMPERATURE_BASED_FAN_AUTO,
                 CONF_UNIT_RESET_REASSERTS, CONF_UNIT_RESTARTS, CONF_REPORTED_FAN_SPEED,

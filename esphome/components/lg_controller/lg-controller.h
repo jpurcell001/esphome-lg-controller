@@ -335,6 +335,43 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
     };
     ESPPreferenceObject assist_pref_;
 
+    // What the board sends the unit (and adopts from it): COOL, HEAT, FAN_ONLY, OFF...
+    // this->mode is what HA sees. Without the comfort range they are the same; with it,
+    // HA sees HEAT_COOL / OFF and this is the side the board has armed.
+    climate::ClimateMode wire_mode_ = climate::CLIMATE_MODE_OFF;
+
+    // Comfort range (set_comfort_range). HA's two setpoints are target_temperature_low
+    // (heat) and target_temperature_high (cool); the unit holds one mode and one setpoint,
+    // so the board keeps it armed on the side the room is likely to hit next:
+    //   - arming, only while the unit is idle: room above the midpoint + 0.5 °C -> COOL at
+    //     the cool setpoint, below the midpoint - 0.5 °C -> HEAT at the heat setpoint,
+    //     in between -> keep the armed side; an armed side is held >= 1 h;
+    //   - wrong-side catch: the room past the far setpoint for 15 min switches sides even
+    //     inside the hold. If the unit is running, a switch also needs 60 min in the
+    //     current mode and one running changeover per 4 h at most, unless the room is more
+    //     than 1 °C past the setpoint.
+    // An idle mode switch costs nothing on these units (Z6 test 2026-11-23: only the
+    // preheat flag toggles), which is why preheat alone doesn't count as running.
+    bool range_enabled_ = false;
+    bool range_on_ = false;
+    climate::ClimateMode armed_mode_ = climate::CLIMATE_MODE_COOL;
+    uint32_t armed_since_ms_ = 0;          // 0 = no hold (boot, or turned on)
+    uint32_t wire_mode_since_ms_ = 0;
+    uint32_t wrong_side_since_ms_ = 0;
+    uint32_t last_running_changeover_ms_ = 0;
+    bool have_running_changeover_ = false;
+    static constexpr float range_min_band_ = 1.0f;
+    static constexpr float range_neutral_half_ = 0.5f;
+    static const uint32_t range_hold_ms_ = 60UL * 60UL * 1000UL;
+    static const uint32_t range_wrong_side_ms_ = 15UL * 60UL * 1000UL;
+    static const uint32_t range_running_min_ms_ = 60UL * 60UL * 1000UL;
+    static const uint32_t range_running_gap_ms_ = 4UL * 60UL * 60UL * 1000UL;
+    static constexpr float range_comfort_override_ = 1.0f;
+    struct RangeStore {
+        uint8_t armed;
+    };
+    ESPPreferenceObject range_pref_;
+
     uint32_t NVS_STORAGE_VERSION = 2843654U; // Change version if the NVSStorage struct changes
     struct NVSStorage {
         uint8_t capabilities_message[13] = {};
@@ -477,6 +514,20 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
             if (!unit_has_swing_())
                 this->swing_mode = climate::CLIMATE_SWING_OFF;
         }
+        apply_range_traits_();
+    }
+
+    // Comfort range: HA gets On (HEAT_COOL) / Off and two setpoints. FAN_ONLY, DRY and
+    // single COOL / HEAT are internal (the board's armed side, the dehumidifier assist).
+    void apply_range_traits_() {
+        if (!range_enabled_) {
+            return;
+        }
+        climate::ClimateModeMask modes;
+        modes.insert(climate::CLIMATE_MODE_OFF);
+        modes.insert(climate::CLIMATE_MODE_HEAT_COOL);
+        supported_traits_.set_supported_modes(modes);
+        supported_traits_.add_feature_flags(climate::CLIMATE_SUPPORTS_TWO_POINT_TARGET_TEMPERATURE);
     }
 
     // True unless the capabilities are known and the unit reports neither swing axis.
@@ -516,7 +567,7 @@ public:
                 remember_intended_();
             }
             assist_active_ = true;
-            this->mode = climate::CLIMATE_MODE_FAN_ONLY;
+            wire_mode_ = climate::CLIMATE_MODE_FAN_ONLY;
             this->fan_mode = climate::CLIMATE_FAN_LOW;
             this->target_temperature = intended_target_;
             this->action = climate::CLIMATE_ACTION_FAN;
@@ -525,7 +576,7 @@ public:
         } else {
             assist_active_ = false;
             restore_intended_to_state_();
-            ESP_LOGI(TAG, "Dehumidifier assist off: restoring mode %u", unsigned(this->mode));
+            ESP_LOGI(TAG, "Dehumidifier assist off: restoring mode %u", unsigned(wire_mode_));
         }
         save_assist_();
         unit_fan_raw_ = 0xFF;
@@ -557,10 +608,34 @@ public:
         return unit_view_millis_ != 0 && unit_mode_ == climate::CLIMATE_MODE_FAN_ONLY;
     }
     climate::ClimateMode get_intended_mode() const {
-        return have_intended_ ? intended_mode_ : this->mode;
+        return have_intended_ ? intended_mode_ : wire_mode_;
     }
     float get_intended_target() const {
         return have_intended_ ? intended_target_ : this->target_temperature;
+    }
+    // The mode HA should save and restore (the door shutoff's "Intended Mode"): with the
+    // comfort range, On (HEAT_COOL) or OFF; otherwise the intended unit mode.
+    climate::ClimateMode get_saved_mode() const {
+        if (range_enabled_) {
+            return range_on_ ? climate::CLIMATE_MODE_HEAT_COOL : climate::CLIMATE_MODE_OFF;
+        }
+        return get_intended_mode();
+    }
+    bool is_comfort_range() const { return range_enabled_; }
+    // The side the board has the unit armed on (COOL / HEAT), or OFF.
+    climate::ClimateMode get_armed_mode() const {
+        return (range_enabled_ && range_on_) ? armed_mode_ : climate::CLIMATE_MODE_OFF;
+    }
+    void set_comfort_range(bool value) { range_enabled_ = value; }
+
+    // Every publish goes through here: HA's mode is derived from the board's state.
+    void publish_state() {
+        if (range_enabled_) {
+            this->mode = range_on_ ? climate::CLIMATE_MODE_HEAT_COOL : climate::CLIMATE_MODE_OFF;
+        } else {
+            this->mode = wire_mode_;
+        }
+        climate::Climate::publish_state();
     }
     void set_overcooling_target(int value) {
         overcooling_target_ = value;
@@ -735,13 +810,43 @@ public:
         AssistStore assist{};
         bool had_assist = assist_pref_.load(&assist) && assist.active;
 
+        range_pref_ = global_preferences->make_preference<RangeStore>(
+            this->get_object_id_hash() ^ 0x524E4745U);  // "RNGE"
+        RangeStore range_store{};
+        bool have_range_store = range_enabled_ && range_pref_.load(&range_store);
+
+        // The restore only applies a mode the traits offer, so set them up first. With the
+        // comfort range, offer every unit mode for now so a single-setpoint state saved
+        // before the range existed (COOL / HEAT) still restores and can be migrated;
+        // configure_capabilities() below narrows them to On / Off.
+        configure_capabilities();
+        if (range_enabled_) {
+            climate::ClimateModeMask all_modes;
+            all_modes.insert(climate::CLIMATE_MODE_OFF);
+            all_modes.insert(climate::CLIMATE_MODE_COOL);
+            all_modes.insert(climate::CLIMATE_MODE_HEAT);
+            all_modes.insert(climate::CLIMATE_MODE_DRY);
+            all_modes.insert(climate::CLIMATE_MODE_FAN_ONLY);
+            all_modes.insert(climate::CLIMATE_MODE_HEAT_COOL);
+            supported_traits_.set_supported_modes(all_modes);
+        }
+
         auto restore = this->restore_state_();
         if (restore.has_value()) {
             restore->apply(this);
+            if (range_enabled_) {
+                restore_range_(have_range_store ? range_store.armed : 0);
+            } else {
+                wire_mode_ = this->mode;
+            }
             if (had_assist) {
                 // Rebooted mid-assist: the restored state is the FAN_ONLY we displayed.
                 // Come back with the intent; the package re-enters the assist if needed.
-                this->mode = static_cast<climate::ClimateMode>(assist.mode);
+                wire_mode_ = static_cast<climate::ClimateMode>(assist.mode);
+                if (range_enabled_ && (wire_mode_ == climate::CLIMATE_MODE_COOL ||
+                                       wire_mode_ == climate::CLIMATE_MODE_HEAT)) {
+                    armed_mode_ = wire_mode_;
+                }
                 this->target_temperature = assist.target;
                 if (assist.has_fan) {
                     this->fan_mode = static_cast<climate::ClimateFanMode>(assist.fan);
@@ -762,10 +867,14 @@ public:
                 operation_mode_changed_ = true;
             }
         } else {
-            this->mode = climate::CLIMATE_MODE_OFF;
+            wire_mode_ = climate::CLIMATE_MODE_OFF;
             this->target_temperature = 20;
+            this->target_temperature_low = 19.5;
+            this->target_temperature_high = 23.0;
+            range_on_ = false;
             this->fan_mode = climate::CLIMATE_FAN_MEDIUM;
             this->swing_mode = climate::CLIMATE_SWING_OFF;
+            configure_capabilities();
             this->publish_state();
         }
 
@@ -804,6 +913,10 @@ public:
 
     // Process changes from HA.
     void control(const climate::ClimateCall &call) override {
+        if (range_enabled_) {
+            control_range_(call);
+            return;
+        }
         if (assist_active_) {
             if (!call.get_mode().has_value() && !call.get_fan_mode().has_value()) {
                 // Setpoint (or swing) only: a new intended setpoint; the assist stays on.
@@ -827,11 +940,11 @@ public:
             restore_intended_to_state_();
         }
         if (call.get_mode().has_value()) {
-            this->mode = *call.get_mode();
+            wire_mode_ = *call.get_mode();
             operation_mode_changed_ = true;
-            if (this->mode == climate::CLIMATE_MODE_OFF) {
+            if (wire_mode_ == climate::CLIMATE_MODE_OFF) {
                 this->action = climate::CLIMATE_ACTION_OFF;
-            } else if (this->mode == climate::CLIMATE_MODE_FAN_ONLY) {
+            } else if (wire_mode_ == climate::CLIMATE_MODE_FAN_ONLY) {
                 this->action = climate::CLIMATE_ACTION_FAN;
             } else if (this->action == climate::CLIMATE_ACTION_OFF) {
                 this->action = climate::CLIMATE_ACTION_IDLE;
@@ -854,6 +967,303 @@ public:
         // A fresh command from HA re-arms reasserting after a give-up.
         reassert_suspended_ = false;
         reasserts_in_window_ = 0;
+        this->publish_state();
+    }
+
+    // HA command with the comfort range: On (HEAT_COOL) / Off, the two setpoints, fan.
+    void control_range_(const climate::ClimateCall &call) {
+        bool mode_cmd = call.get_mode().has_value();
+        bool fan_cmd = call.get_fan_mode().has_value();
+        bool low_cmd = call.get_target_temperature_low().has_value();
+        bool high_cmd = call.get_target_temperature_high().has_value();
+
+        if (low_cmd || high_cmd) {
+            float lo = low_cmd ? get_roundtrip_target_temperature(*call.get_target_temperature_low())
+                               : this->target_temperature_low;
+            float hi = high_cmd ? get_roundtrip_target_temperature(*call.get_target_temperature_high())
+                                : this->target_temperature_high;
+            // Keep a minimum band: move the end that wasn't set (or the cool end if both were).
+            if (hi - lo < range_min_band_) {
+                if (low_cmd && !high_cmd) {
+                    hi = get_roundtrip_target_temperature(lo + range_min_band_);
+                } else {
+                    lo = get_roundtrip_target_temperature(hi - range_min_band_);
+                }
+            }
+            this->target_temperature_low = lo;
+            this->target_temperature_high = hi;
+            ESP_LOGI(TAG, "Comfort range set: heat %.1f / cool %.1f C", lo, hi);
+        }
+
+        if (assist_active_ && !mode_cmd && !fan_cmd) {
+            // Setpoints only during the assist: update the armed side's setpoint, keep it.
+            intended_target_ = armed_setpoint_();
+            this->target_temperature = intended_target_;
+            save_assist_();
+            if (call.get_swing_mode().has_value()) {
+                set_swing_mode(*call.get_swing_mode());
+            }
+            user_changed_settings_ = true;
+            pending_status_change_ = true;
+            this->publish_state();
+            return;
+        }
+        if (assist_active_) {
+            ESP_LOGI(TAG, "HA command during dehumidifier assist: ending it");
+            restore_intended_to_state_();
+        }
+
+        if (mode_cmd) {
+            bool on = *call.get_mode() != climate::CLIMATE_MODE_OFF;
+            if (on != range_on_) {
+                range_on_ = on;
+                operation_mode_changed_ = true;
+                // Turning on arms the nearer side straight away (no hold).
+                armed_since_ms_ = 0;
+                wrong_side_since_ms_ = 0;
+                if (on) {
+                    pick_armed_side_now_();
+                }
+            }
+        }
+        if (range_on_) {
+            if (wire_mode_ != armed_mode_) {
+                wire_mode_ = armed_mode_;
+                wire_mode_since_ms_ = millis();
+                operation_mode_changed_ = true;
+            }
+            this->target_temperature = armed_setpoint_();
+            if (this->action == climate::CLIMATE_ACTION_OFF) {
+                this->action = climate::CLIMATE_ACTION_IDLE;
+            }
+        } else {
+            if (wire_mode_ != climate::CLIMATE_MODE_OFF) {
+                operation_mode_changed_ = true;
+            }
+            wire_mode_ = climate::CLIMATE_MODE_OFF;
+            this->action = climate::CLIMATE_ACTION_OFF;
+        }
+        if (fan_cmd) {
+            this->fan_mode = *call.get_fan_mode();
+            unit_fan_raw_ = 0xFF;
+        }
+        if (call.get_swing_mode().has_value()) {
+            set_swing_mode(*call.get_swing_mode());
+        }
+        user_changed_settings_ = true;
+        pending_status_change_ = true;
+        remember_intended_();
+        save_range_();
+        reassert_suspended_ = false;
+        reasserts_in_window_ = 0;
+        this->publish_state();
+    }
+
+    float armed_setpoint_() const {
+        return armed_mode_ == climate::CLIMATE_MODE_HEAT ? this->target_temperature_low
+                                                          : this->target_temperature_high;
+    }
+
+    // The room temperature the board feeds the unit, in °C, unrounded.
+    optional<float> range_room_temp_() const {
+        if (temperature_sensor_ == nullptr) {
+            return {};
+        }
+        float t = temperature_sensor_->get_state();
+        if (std::isnan(t) || t == 0) {
+            return {};
+        }
+        if (fahrenheit_) {
+            t = (t - 32.0f) / 1.8f;
+        }
+        return t;
+    }
+
+    // Nearer setpoint with the neutral zone; keeps the current side inside it.
+    climate::ClimateMode nearer_side_(float room, climate::ClimateMode current) const {
+        float mid = (this->target_temperature_low + this->target_temperature_high) / 2.0f;
+        if (room > mid + range_neutral_half_) {
+            return climate::CLIMATE_MODE_COOL;
+        }
+        if (room < mid - range_neutral_half_) {
+            return climate::CLIMATE_MODE_HEAT;
+        }
+        return current;
+    }
+
+    void pick_armed_side_now_() {
+        if (auto t = range_room_temp_()) {
+            armed_mode_ = nearer_side_(*t, armed_mode_);
+        }
+    }
+
+    void save_range_() {
+        if (!range_enabled_) {
+            return;
+        }
+        RangeStore s{};
+        s.armed = uint8_t(armed_mode_);
+        range_pref_.save(&s);
+    }
+
+    // After the climate restore: the saved range, or a single setpoint saved before the
+    // range existed (migrated around it). armed_hint is the saved armed side, 0 if none.
+    void restore_range_(uint8_t armed_hint) {
+        float lo = this->target_temperature_low;
+        float hi = this->target_temperature_high;
+        climate::ClimateMode m = this->mode;
+        bool valid = !std::isnan(lo) && !std::isnan(hi) && lo >= 10 && lo <= 30 &&
+                     hi >= 15 && hi <= 32 && hi - lo >= 0.5f;
+        climate::ClimateMode hint = static_cast<climate::ClimateMode>(armed_hint);
+        if (valid && (m == climate::CLIMATE_MODE_HEAT_COOL || m == climate::CLIMATE_MODE_OFF)) {
+            range_on_ = m == climate::CLIMATE_MODE_HEAT_COOL;
+        } else {
+            // The old single setpoint shares its bytes with target_temperature_low.
+            float t = this->target_temperature_low;
+            if (std::isnan(t) || t < 10 || t > 32) {
+                t = 22.5f;
+            }
+            if (m == climate::CLIMATE_MODE_HEAT) {
+                lo = t;
+                hi = std::max(t + 3.5f, 23.0f);
+                hint = climate::CLIMATE_MODE_HEAT;
+            } else {
+                hi = t;
+                lo = std::min(t - 3.0f, 19.5f);
+                hint = climate::CLIMATE_MODE_COOL;
+            }
+            range_on_ = m != climate::CLIMATE_MODE_OFF;
+            ESP_LOGW(TAG, "comfort range: migrated a single-setpoint state (mode %u, %.1f C) "
+                     "to heat %.1f / cool %.1f, %s", unsigned(m), t, lo, hi,
+                     range_on_ ? "on" : "off");
+        }
+        this->target_temperature_low = get_roundtrip_target_temperature(lo);
+        this->target_temperature_high = get_roundtrip_target_temperature(hi);
+        armed_mode_ = hint == climate::CLIMATE_MODE_HEAT ? climate::CLIMATE_MODE_HEAT
+                                                          : climate::CLIMATE_MODE_COOL;
+        wire_mode_ = range_on_ ? armed_mode_ : climate::CLIMATE_MODE_OFF;
+        this->target_temperature = armed_setpoint_();
+        armed_since_ms_ = 0;
+    }
+
+    // A wall-controller or unit change the board adopted (now the intent): the range
+    // follows it. A setpoint moves the end of the side it was set on; a COOL / HEAT pick
+    // becomes the armed side (held); OFF turns the range off.
+    void range_adopt_intent_() {
+        if (!range_enabled_ || !have_intended_) {
+            return;
+        }
+        climate::ClimateMode m = intended_mode_;
+        float t = intended_target_;
+        if (m == climate::CLIMATE_MODE_OFF) {
+            range_on_ = false;
+        } else if (m == climate::CLIMATE_MODE_COOL || m == climate::CLIMATE_MODE_HEAT) {
+            range_on_ = true;
+            if (m != armed_mode_) {
+                armed_mode_ = m;
+                armed_since_ms_ = millis();
+            }
+            if (m == climate::CLIMATE_MODE_HEAT) {
+                this->target_temperature_low = t;
+                if (this->target_temperature_high - t < range_min_band_) {
+                    this->target_temperature_high = get_roundtrip_target_temperature(t + range_min_band_);
+                }
+            } else {
+                this->target_temperature_high = t;
+                if (t - this->target_temperature_low < range_min_band_) {
+                    this->target_temperature_low = get_roundtrip_target_temperature(t - range_min_band_);
+                }
+            }
+        } else {
+            // FAN_ONLY / DRY / LG auto picked at the wall: the unit runs it; the range stays.
+            range_on_ = true;
+        }
+        save_range_();
+        ESP_LOGI(TAG, "comfort range follows a wall/unit change: %s, heat %.1f / cool %.1f, armed %s",
+                 range_on_ ? "on" : "off", this->target_temperature_low,
+                 this->target_temperature_high,
+                 armed_mode_ == climate::CLIMATE_MODE_HEAT ? "HEAT" : "COOL");
+    }
+
+    // Every update(): keep the unit armed on the right side (see "Comfort range").
+    void range_tick_() {
+        if (!range_enabled_ || !range_on_ || waiting_for_first_status || is_initializing_) {
+            return;
+        }
+        if (wire_mode_ != climate::CLIMATE_MODE_COOL && wire_mode_ != climate::CLIMATE_MODE_HEAT &&
+            !assist_active_) {
+            return;  // the wall picked FAN_ONLY / DRY / auto: leave it until HA says otherwise
+        }
+        auto t = range_room_temp_();
+        if (!t.has_value()) {
+            return;
+        }
+        uint32_t now = millis();
+        float room = *t;
+        float lo = this->target_temperature_low;
+        float hi = this->target_temperature_high;
+        bool running = unit_compressor_on() || unit_defrost_ || assist_active_;
+
+        bool wrong = (armed_mode_ == climate::CLIMATE_MODE_HEAT && room > hi) ||
+                     (armed_mode_ == climate::CLIMATE_MODE_COOL && room < lo);
+        if (!wrong) {
+            wrong_side_since_ms_ = 0;
+        } else if (wrong_side_since_ms_ == 0) {
+            wrong_side_since_ms_ = now;
+        }
+        climate::ClimateMode other = armed_mode_ == climate::CLIMATE_MODE_HEAT
+                                         ? climate::CLIMATE_MODE_COOL : climate::CLIMATE_MODE_HEAT;
+
+        if (wrong && now - wrong_side_since_ms_ >= range_wrong_side_ms_) {
+            float past = armed_mode_ == climate::CLIMATE_MODE_HEAT ? room - hi : lo - room;
+            if (!running) {
+                arm_(other, "room past the far setpoint for 15 min", false);
+            } else if (past > range_comfort_override_ ||
+                       (now - wire_mode_since_ms_ >= range_running_min_ms_ &&
+                        (!have_running_changeover_ ||
+                         now - last_running_changeover_ms_ >= range_running_gap_ms_))) {
+                arm_(other, "room past the far setpoint (running changeover)", true);
+            }
+            return;
+        }
+        if (running) {
+            return;
+        }
+        climate::ClimateMode want = nearer_side_(room, armed_mode_);
+        if (want != armed_mode_ &&
+            (armed_since_ms_ == 0 || now - armed_since_ms_ >= range_hold_ms_)) {
+            arm_(want, "nearer setpoint", false);
+        }
+    }
+
+    void arm_(climate::ClimateMode side, const char* why, bool running_changeover) {
+        uint32_t now = millis();
+        auto t = range_room_temp_();
+        ESP_LOGI(TAG, "comfort range: arming %s (%s; room %.2f, heat %.1f / cool %.1f)",
+                 side == climate::CLIMATE_MODE_HEAT ? "HEAT" : "COOL", why,
+                 t.has_value() ? *t : NAN, this->target_temperature_low,
+                 this->target_temperature_high);
+        if (assist_active_) {
+            restore_intended_to_state_();
+        }
+        armed_mode_ = side;
+        armed_since_ms_ = now;
+        wrong_side_since_ms_ = 0;
+        if (running_changeover) {
+            have_running_changeover_ = true;
+            last_running_changeover_ms_ = now;
+        }
+        wire_mode_ = side;
+        wire_mode_since_ms_ = now;
+        this->target_temperature = armed_setpoint_();
+        if (this->action == climate::CLIMATE_ACTION_OFF) {
+            this->action = climate::CLIMATE_ACTION_IDLE;
+        }
+        operation_mode_changed_ = true;
+        user_changed_settings_ = true;
+        pending_status_change_ = true;
+        remember_intended_();
+        save_range_();
         this->publish_state();
     }
 
@@ -955,16 +1365,16 @@ public:
 private:
     bool set_action_from_status_(bool outdoor_on, bool preheating, bool defrosting, uint8_t temperature_flags) {
         climate::ClimateAction action = climate::CLIMATE_ACTION_IDLE;
-        if (this->mode == climate::CLIMATE_MODE_OFF) {
+        if (wire_mode_ == climate::CLIMATE_MODE_OFF) {
             action = climate::CLIMATE_ACTION_OFF;
         } else if (defrosting) {
             action = climate::CLIMATE_ACTION_DEFROSTING;
-        } else if (this->mode == climate::CLIMATE_MODE_FAN_ONLY) {
+        } else if (wire_mode_ == climate::CLIMATE_MODE_FAN_ONLY) {
             action = climate::CLIMATE_ACTION_FAN;
         } else if (!outdoor_on || preheating) {
             action = climate::CLIMATE_ACTION_IDLE;
         } else {
-            switch (this->mode) {
+            switch (wire_mode_) {
                 case climate::CLIMATE_MODE_COOL:
                     action = climate::CLIMATE_ACTION_COOLING;
                     break;
@@ -1141,7 +1551,7 @@ private:
             repeated_status_count_ = 0;
             memset(repeated_status_, 0, MsgLen);
         }
-        switch (this->mode) {
+        switch (wire_mode_) {
             case climate::CLIMATE_MODE_COOL:
                 b |= (0 << 2) | 0x2;
                 break;
@@ -1581,7 +1991,7 @@ private:
         }
 
         // The unit's own view, from every unit frame (before any early return below): what
-        // it is actually doing, as distinct from this->mode, which is what we commanded.
+        // it is actually doing, as distinct from wire_mode_, which is what we commanded.
         if (sender == MessageSender::Unit) {
             unit_mode_ = new_mode;
             unit_compressor_on_ = buffer[5] & 0x4;
@@ -1678,7 +2088,7 @@ private:
         bool new_active_reservation = buffer[3] & 0x10;
 
         // Make all the changes if changes are allowed.
-        bool mode_changed = this->mode != new_mode;
+        bool mode_changed = wire_mode_ != new_mode;
         bool fan_mode_changed = this->fan_mode != new_fan_mode;
         bool swing_mode_changed = this->swing_mode != new_swing_mode;
         bool set_temperature_changed =
@@ -1759,7 +2169,7 @@ private:
                 if (sender == MessageSender::Slave && settings_changed &&
                     !waiting_for_first_status) {
                     if (mode_changed) {
-                        bool was_off = this->mode == climate::CLIMATE_MODE_OFF;
+                        bool was_off = wire_mode_ == climate::CLIMATE_MODE_OFF;
                         bool now_off = new_mode == climate::CLIMATE_MODE_OFF;
                         wall_changes.push_back(was_off != now_off ? "power" : "mode");
                     }
@@ -1771,7 +2181,7 @@ private:
                     }
                 }
 
-                this->mode = new_mode;
+                wire_mode_ = new_mode;
                 this->fan_mode = new_fan_mode;
                 if (fan_val == 5 || fan_val == 6) {
                     unit_fan_raw_ = fan_val;
@@ -1806,6 +2216,7 @@ private:
                     }
                     remember_intended_();
                 }
+                range_adopt_intent_();
                 if (sender == MessageSender::Unit && !waiting_for_first_status) {
                     note_unit_change_("adopted", buffer);
                 }
@@ -1984,7 +2395,7 @@ private:
     // The current state becomes the state to hold. That replaces whatever the dehumidifier
     // assist was holding, so it also ends the assist.
     void remember_intended_() {
-        intended_mode_ = this->mode;
+        intended_mode_ = wire_mode_;
         intended_target_ = this->target_temperature;
         intended_fan_mode_ = this->fan_mode;
         have_intended_ = true;
@@ -1998,13 +2409,13 @@ private:
         if (!have_intended_) {
             return;
         }
-        this->mode = intended_mode_;
+        wire_mode_ = intended_mode_;
         this->target_temperature = intended_target_;
         this->fan_mode = intended_fan_mode_;
         unit_fan_raw_ = 0xFF;
-        if (this->mode == climate::CLIMATE_MODE_OFF) {
+        if (wire_mode_ == climate::CLIMATE_MODE_OFF) {
             this->action = climate::CLIMATE_ACTION_OFF;
-        } else if (this->mode == climate::CLIMATE_MODE_FAN_ONLY) {
+        } else if (wire_mode_ == climate::CLIMATE_MODE_FAN_ONLY) {
             this->action = climate::CLIMATE_ACTION_FAN;
         } else {
             this->action = climate::CLIMATE_ACTION_IDLE;
@@ -2077,7 +2488,7 @@ private:
         }
 
         drop_assist_for_resend_();
-        this->mode = intended_mode_;
+        wire_mode_ = intended_mode_;
         this->target_temperature = intended_target_;
         this->fan_mode = intended_fan_mode_;
         unit_fan_raw_ = 0xFF;
@@ -2132,7 +2543,7 @@ private:
             set_timeout("reinit_send", reinit_send_delay_ms_, [this]() {
                 if (have_intended_) {
                     drop_assist_for_resend_();
-                    this->mode = intended_mode_;
+                    wire_mode_ = intended_mode_;
                     this->target_temperature = intended_target_;
                     this->fan_mode = intended_fan_mode_;
                     unit_fan_raw_ = 0xFF;
@@ -2488,7 +2899,8 @@ private:
                 ignore_callbacks_ = true;
                 sleep_timer_.publish_state(0);
                 ignore_callbacks_ = false;
-                this->mode = climate::CLIMATE_MODE_OFF;
+                wire_mode_ = climate::CLIMATE_MODE_OFF;
+                range_on_ = false;
                 this->action = climate::CLIMATE_ACTION_OFF;
                 pending_status_change_ = true;
                 remember_intended_();
@@ -2522,6 +2934,8 @@ private:
             reinit_echo_type_b_ = false;
             is_initializing_ = false;
         }
+
+        range_tick_();
 
         // Send a status message every 20 seconds.
         // Slave controllers only send a status message when settings are changed.
