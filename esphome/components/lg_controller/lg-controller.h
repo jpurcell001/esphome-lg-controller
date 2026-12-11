@@ -208,6 +208,17 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
     uint8_t repeated_status_count_ = 0;
     static const uint8_t repeated_status_threshold_ = 2;
 
+    // Heat stall nudge (set_wire_temp_cap): an upper bound, in °C, on the room temperature
+    // transmitted to the unit. A lease: it applies only while refreshed within
+    // wire_temp_cap_lease_ms_, so a caller that stops calling (a YAML bug, a stuck state
+    // machine) cannot strand it. 0 = never set.
+    float wire_temp_cap_c_ = NAN;
+    uint32_t wire_temp_cap_ms_ = 0;
+    static const uint32_t wire_temp_cap_lease_ms_ = 60UL * 1000UL;
+    // The room temperature last put in a status frame (after the cap and rounding), in °C.
+    // NAN until the first frame, and while the unit's own thermistor is in use.
+    float last_wire_room_temp_ = NAN;
+
     uint8_t send_buf_[MsgLen] = {};
     uint32_t last_sent_status_millis_ = 0;
     uint32_t last_sent_recv_type_b_millis_ = 0;
@@ -591,6 +602,37 @@ public:
         this->publish_state();
     }
     bool is_assist_active() const { return assist_active_; }
+
+    // Heat stall nudge: cap the room temperature transmitted to the unit at cap_c (°C) so
+    // a unit stalled on a low compressor step sees a bigger heating error. It is a lease:
+    // the caller re-sends it at least every 60 s for as long as it wants the cap, and it
+    // lapses on its own otherwise. Applied only while the board drives the unit in HEAT
+    // (never COOL, FAN_ONLY or the assist), only on the wire: HA's current_temperature
+    // and the comfort range's arming keep the true room temperature. Reaches the unit
+    // with the next status frame (at most 20 s).
+    void set_wire_temp_cap(float cap_c) {
+        if (std::isnan(cap_c)) {
+            clear_wire_temp_cap();
+            return;
+        }
+        wire_temp_cap_c_ = cap_c;
+        wire_temp_cap_ms_ = millis();
+    }
+    void clear_wire_temp_cap() {
+        wire_temp_cap_c_ = NAN;
+        wire_temp_cap_ms_ = 0;
+    }
+    // True while the cap would apply to the next status frame (set, lease fresh, HEAT).
+    bool wire_temp_cap_active() const {
+        return wire_temp_cap_ms_ != 0 && !std::isnan(wire_temp_cap_c_) &&
+               millis() - wire_temp_cap_ms_ < wire_temp_cap_lease_ms_ &&
+               wire_mode_ == climate::CLIMATE_MODE_HEAT;
+    }
+    // The room temperature in the last status frame, °C (after any cap and the 0.5 °C
+    // rounding): what the unit was actually told. NAN before the first frame and while
+    // the unit uses its own thermistor.
+    float last_wire_room_temp() const { return last_wire_room_temp_; }
+
     // From the unit's last status frame (not the optimistic commanded state). The indoor
     // blower runs in FAN_ONLY, and with the compressor on in any other mode except during
     // hot-start preheat and defrost, which hold it off. A unit reporting an error is not
@@ -1491,7 +1533,9 @@ private:
         pending_status_change_ = true;
     }
 
-    optional<float> get_room_temp() const {
+    // apply_cap: the heat-stall-nudge cap (set_wire_temp_cap) is for the wire only;
+    // pass false for the true room temperature shown to HA.
+    optional<float> get_room_temp(bool apply_cap = true) const {
         if (temperature_sensor_ == nullptr) {
             return {};
         }
@@ -1502,6 +1546,15 @@ private:
         }
         if (fahrenheit_) {
             temp = TempConversion::fahrenheit_to_lgcelsius(temp);
+        }
+        if (apply_cap && wire_temp_cap_active()) {
+            // The cap is in °C, like the setpoint; in Fahrenheit mode it goes through
+            // the same LG-Celsius mapping as the setpoint does in send_status_message.
+            float cap = wire_temp_cap_c_;
+            if (fahrenheit_) {
+                cap = TempConversion::celsius_to_lgcelsius(cap);
+            }
+            temp = std::min(temp, cap);
         }
         if (temp < 11) {
             return 11;
@@ -1682,6 +1735,8 @@ private:
         ThermistorSetting thermistor =
             internal_thermistor_.state ? ThermistorSetting::Unit : ThermistorSetting::Controller;
         float temp;
+        // The true room temperature for HA, without the heat-stall-nudge cap.
+        optional<float> ha_room_temp = get_room_temp(false);
         if (auto maybe_temp = get_room_temp()) {
             temp = *maybe_temp;
         } else {
@@ -1730,10 +1785,19 @@ private:
         pending_send_ = PendingSendKind::Status;
         last_sent_status_millis_ = last_write_millis_;
 
+        // What the unit was told, in °C (the "Temp On Wire" diagnostic).
+        if (thermistor == ThermistorSetting::Controller) {
+            last_wire_room_temp_ =
+                fahrenheit_ ? TempConversion::lgcelsius_to_celsius(temp) : temp;
+        } else {
+            last_wire_room_temp_ = NAN;
+        }
+
         // If we sent an updated temperature to the AC, update temperature in HA too.
-        // Slave controller temperature sensor is ignored.
-        if (!slave_ && thermistor == ThermistorSetting::Controller) {
-            float ha_temp = temp;
+        // Slave controller temperature sensor is ignored. HA gets the uncapped value
+        // (same rounding), so the heat stall nudge never shows on the climate card.
+        if (!slave_ && thermistor == ThermistorSetting::Controller && ha_room_temp.has_value()) {
+            float ha_temp = *ha_room_temp;
             if (fahrenheit_) {
                 ha_temp = TempConversion::lgcelsius_to_celsius(ha_temp);
             }
