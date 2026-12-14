@@ -219,6 +219,15 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
     // NAN until the first frame, and while the unit's own thermistor is in use.
     float last_wire_room_temp_ = NAN;
 
+    // Heat stall nudge, setpoint method (set_wire_target_bump): °C added to the setpoint
+    // transmitted to the unit, never to HA's. A lease like the cap above. bump_applied_c_
+    // is what the status frames carry now (0 = none); a change of it goes out with the
+    // changed flag, since the unit re-picks its heating step at a setpoint change.
+    float wire_target_bump_c_ = 0;
+    uint32_t wire_target_bump_ms_ = 0;
+    static const uint32_t wire_target_bump_lease_ms_ = 60UL * 1000UL;
+    float wire_target_bump_applied_c_ = 0;
+
     uint8_t send_buf_[MsgLen] = {};
     uint32_t last_sent_status_millis_ = 0;
     uint32_t last_sent_recv_type_b_millis_ = 0;
@@ -633,6 +642,30 @@ public:
     // the unit uses its own thermistor.
     float last_wire_room_temp() const { return last_wire_room_temp_; }
 
+    // Heat stall nudge, setpoint method: raise the setpoint transmitted to the unit by
+    // bump_c (°C, > 0) so a unit stalled on a low compressor step sees a setpoint change
+    // and a bigger heating error. HA's setpoints, get_intended_target() and the comfort
+    // range keep the real value. A lease, as set_wire_temp_cap: re-send at least every
+    // 60 s. Applied only while the board drives the unit in HEAT outside the dehumidifier
+    // assist. Starting, ending (including a lapsed lease) or changing it sends a status
+    // frame with the changed flag.
+    void set_wire_target_bump(float bump_c) {
+        if (std::isnan(bump_c) || bump_c <= 0) {
+            clear_wire_target_bump();
+            return;
+        }
+        wire_target_bump_c_ = bump_c;
+        wire_target_bump_ms_ = millis();
+        sync_wire_target_bump_();
+    }
+    void clear_wire_target_bump() {
+        wire_target_bump_c_ = 0;
+        wire_target_bump_ms_ = 0;
+        sync_wire_target_bump_();
+    }
+    // The bump the status frames carry now, °C (0 = none).
+    float wire_target_bump_applied() const { return wire_target_bump_applied_c_; }
+
     // From the unit's last status frame (not the optimistic commanded state). The indoor
     // blower runs in FAN_ONLY, and with the compressor on in any other mode except during
     // hot-start preheat and defrost, which hold it off. A unit reporting an error is not
@@ -657,6 +690,28 @@ public:
     climate::ClimateMode get_intended_mode() const {
         return have_intended_ ? intended_mode_ : wire_mode_;
     }
+    bool wire_target_bump_wanted_() const {
+        return wire_target_bump_ms_ != 0 && wire_target_bump_c_ > 0 &&
+               millis() - wire_target_bump_ms_ < wire_target_bump_lease_ms_ &&
+               wire_mode_ == climate::CLIMATE_MODE_HEAT && !assist_active_;
+    }
+    // Bring the applied bump in line with the lease; a change is sent as a user change.
+    void sync_wire_target_bump_() {
+        float want = wire_target_bump_wanted_() ? wire_target_bump_c_ : 0;
+        if (float_equal(want, wire_target_bump_applied_c_)) {
+            return;
+        }
+        ESP_LOGI(TAG, "heat nudge: wire setpoint bump %.1f -> %.1f C (setpoint %.1f C)",
+                 wire_target_bump_applied_c_, want, wire_target_);
+        wire_target_bump_applied_c_ = want;
+        user_changed_settings_ = true;
+        pending_status_change_ = true;
+    }
+    // The setpoint the status frames carry: wire_target_ plus any applied bump.
+    float effective_wire_target_() const {
+        return wire_target_ + wire_target_bump_applied_c_;
+    }
+
     float get_intended_target() const {
         return have_intended_ ? intended_target_ : wire_target_;
     }
@@ -1319,6 +1374,9 @@ public:
     void loop() override {
         uint32_t millis_now = millis();
 
+        // A lapsed lease or a mode change ends the setpoint bump (and resends).
+        sync_wire_target_bump_();
+
         // Track if the RX pin is idle for at least 500 ms to avoid collisions on the bus as much
         // as possible. If there is still a collision, we'll likely both start sending at
         // approximately the same time and the message will hopefully be corrupt (and ignored)
@@ -1712,7 +1770,7 @@ private:
         // Byte 4.
         send_buf_[4] = last_recv_status_[4];
 
-        float target = wire_target_;
+        float target = effective_wire_target_();
         if (fahrenheit_) {
             target = TempConversion::celsius_to_lgcelsius(target);
         }
@@ -2162,8 +2220,10 @@ private:
         bool mode_changed = wire_mode_ != new_mode;
         bool fan_mode_changed = this->fan_mode != new_fan_mode;
         bool swing_mode_changed = this->swing_mode != new_swing_mode;
+        // Against what we sent, bump included: the unit echoing our bumped setpoint is
+        // not a change.
         bool set_temperature_changed =
-            !float_equal(wire_target_, target);
+            !float_equal(effective_wire_target_(), target);
         bool purifier_changed = purifier_.state != new_purifier;
         bool reservation_changed = active_reservation_ != new_active_reservation;
         // Don't update our settings if we have a pending change/send,
@@ -2266,7 +2326,13 @@ private:
                     // 0xAA message.
                     set_swing_mode(new_swing_mode);
                 }
-                wire_target_ = target;
+                // The unit reports the setpoint it holds, bump included.
+                wire_target_ = set_temperature_changed ? target : target - wire_target_bump_applied_c_;
+                if (set_temperature_changed && wire_target_bump_applied_c_ != 0) {
+                    // A real change from the unit or a wall controller: take it as the
+                    // setpoint, drop the bump; a renewed lease re-applies it on top.
+                    wire_target_bump_applied_c_ = 0;
+                }
                 ignore_callbacks_ = true;
                 purifier_.publish_state(buffer[2] & 0x4);
                 ignore_callbacks_ = false;
