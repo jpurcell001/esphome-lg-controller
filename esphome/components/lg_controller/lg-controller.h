@@ -215,6 +215,11 @@ class LgController final : public climate::Climate, public uart::UARTDevice, pub
     float wire_temp_cap_c_ = NAN;
     uint32_t wire_temp_cap_ms_ = 0;
     static const uint32_t wire_temp_cap_lease_ms_ = 60UL * 1000UL;
+    // Heat stall nudge, restart method (set_wire_temp_floor): a lower bound, in °C, on the
+    // room temperature transmitted to the unit, to make it see the room as warm and stop
+    // its compressor (thermo-off). Same lease as the cap.
+    float wire_temp_floor_c_ = NAN;
+    uint32_t wire_temp_floor_ms_ = 0;
     // The room temperature last put in a status frame (after the cap and rounding), in °C.
     // NAN until the first frame, and while the unit's own thermistor is in use.
     float last_wire_room_temp_ = NAN;
@@ -630,6 +635,27 @@ public:
     void clear_wire_temp_cap() {
         wire_temp_cap_c_ = NAN;
         wire_temp_cap_ms_ = 0;
+    }
+    // Heat stall nudge, restart method: floor the room temperature transmitted to the unit
+    // at floor_c (°C) so the unit sees the room above its setpoint and stops (thermo-off);
+    // clearing it (with a cap set) makes it restart into a big error. A lease like the cap;
+    // HEAT only, wire only. Applied after the cap if both are set.
+    void set_wire_temp_floor(float floor_c) {
+        if (std::isnan(floor_c)) {
+            clear_wire_temp_floor();
+            return;
+        }
+        wire_temp_floor_c_ = floor_c;
+        wire_temp_floor_ms_ = millis();
+    }
+    void clear_wire_temp_floor() {
+        wire_temp_floor_c_ = NAN;
+        wire_temp_floor_ms_ = 0;
+    }
+    bool wire_temp_floor_active() const {
+        return wire_temp_floor_ms_ != 0 && !std::isnan(wire_temp_floor_c_) &&
+               millis() - wire_temp_floor_ms_ < wire_temp_cap_lease_ms_ &&
+               wire_mode_ == climate::CLIMATE_MODE_HEAT;
     }
     // True while the cap would apply to the next status frame (set, lease fresh, HEAT).
     bool wire_temp_cap_active() const {
@@ -1613,6 +1639,13 @@ private:
                 cap = TempConversion::celsius_to_lgcelsius(cap);
             }
             temp = std::min(temp, cap);
+        }
+        if (apply_cap && wire_temp_floor_active()) {
+            float floor_c = wire_temp_floor_c_;
+            if (fahrenheit_) {
+                floor_c = TempConversion::celsius_to_lgcelsius(floor_c);
+            }
+            temp = std::max(temp, floor_c);
         }
         if (temp < 11) {
             return 11;
